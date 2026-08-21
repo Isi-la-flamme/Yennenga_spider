@@ -5,6 +5,8 @@ import warnings
 from urllib.parse import urljoin, urlparse, urlunparse, parse_qs
 from bs4 import BeautifulSoup
 from config import Config
+from logger import logger
+from stats import stats
 
 # Désactiver les warnings SSL
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -64,7 +66,7 @@ class YennengaCrawler:
             return normalized
             
         except Exception as e:
-            print(f"⚠️ Erreur de normalisation pour {url} : {e}")
+            logger.warning(f"⚠️ Erreur de normalisation pour {url} : {e}")
             return url  # En cas d'erreur, retourner l'URL originale
     
     def is_binary_url(self, url):
@@ -202,23 +204,23 @@ class YennengaCrawler:
         """Crawler une URL avec gestion des tentatives"""
             # Protection contre les URLs None ou vides
         if not url or url == 'None' or not url.strip():
-            print(f"⚠️ URL invalide ignorée : {url}")
+            logger.warning("URL vide ou None, ignorée")
             return None
         
         # Protection contre les URLs mal formées
         if not url.startswith(('http://', 'https://')):
-            print(f"⚠️ URL mal formée ignorée : {url}")
+            logger.warning(f"URL mal formée ignorée : {url}")
             return None
         
-        print(f"🕷️ Crawling : {url} (tentative {attempt}/{Config.MAX_RETRIES})")        
+        logger.info(f"🕷️ Crawling : {url} (tentative {attempt}/{Config.MAX_RETRIES})")
         # Vérifier si déjà visité (sauf pour les retry)
         if attempt == 1 and self.redis.is_visited(url):
-            print(f"   ⏭️ Déjà visité : {url}")
+            logger.info(f"   ⏭️ Déjà visité : {url}")
             return None
         
         # Vérifier les filtres avant de crawler
         if not self.should_crawl(url):
-            print(f"   🚫 Filtré : {url}")
+            logger.warning(f"   🚫 Filtré : {url}")
             self.redis.add_visited(url)
             return None
         
@@ -241,7 +243,7 @@ class YennengaCrawler:
             
             # Gérer les redirections
             if normalized_old != normalized_new:
-                print(f"   🔄 Redirection vers : {normalized_new}")
+                logger.info(f"   🔄 Redirection vers : {normalized_new}")
                 
                 # Marquer l'ancienne URL comme visitée
                 self.redis.add_visited(url)
@@ -250,32 +252,32 @@ class YennengaCrawler:
                 if not self.redis.is_visited(normalized_new):
                     if self.should_crawl(normalized_new):
                         self.redis.push_url(normalized_new, 'high')
-                        print(f"   📌 Nouvelle URL ajoutée : {normalized_new}")
+                        logger.info(f"   📌 Nouvelle URL ajoutée : {normalized_new}")
                     else:
-                        print(f"   🚫 Nouvelle URL filtrée")
+                        logger.warning(f"   🚫 Nouvelle URL filtrée : {normalized_new}")
                 else:
-                    print(f"   ⏭️ La nouvelle URL est déjà visitée")
-                
+                    logger.info(f"   ⏭️ La nouvelle URL est déjà visitée : {normalized_new}")
+
                 return None
             
             # Vérifier le statut
             if status_code != 200:
-                print(f"   ⚠️ Status {status_code} pour {url}")
+                logger.warning(f"   ⚠️ Status {status_code} pour {url}")
                 
                 # Erreurs serveur : on réessaie
                 if status_code in [500, 502, 503, 504]:
                     if attempt < Config.MAX_RETRIES:
                         delay = min(Config.RETRY_DELAY * (Config.RETRY_BACKOFF ** (attempt - 1)), Config.MAX_RETRY_DELAY)
-                        print(f"   🔁 Erreur serveur, nouvelle tentative dans {delay}s")
+                        logger.info(f"   🔁 Erreur serveur, nouvelle tentative dans {delay}s")
                         time.sleep(delay)
                         return self.crawl_url(url, attempt + 1)
                     else:
-                        print(f"   ❌ Abandon après {Config.MAX_RETRIES} tentatives")
+                        logger.error(f"   ❌ Abandon après {Config.MAX_RETRIES} tentatives")
                         self.redis.add_visited(url)
                         return None
                 # Erreurs client (404, 403, etc.) : on abandonne
                 else:
-                    print(f"   🚫 Erreur client, abandon")
+                    logger.warning(f"   🚫 Erreur client, abandon : {url}")
                     self.redis.add_visited(url)
                     return None
             
@@ -283,7 +285,7 @@ class YennengaCrawler:
             domain = urlparse(url).netloc
             if domain in self.site_page_count:
                 if self.site_page_count[domain] >= Config.MAX_PAGES_PER_SITE:
-                    print(f"   ⛔ Limite atteinte pour {domain} ({Config.MAX_PAGES_PER_SITE} pages)")
+                    logger.warning(f"   ⛔ Limite atteinte pour {domain} ({Config.MAX_PAGES_PER_SITE} pages)")
                     self.redis.add_visited(url)
                     return None
             else:
@@ -292,7 +294,7 @@ class YennengaCrawler:
             # Vérifier le type de contenu
             content_type = response.headers.get('content-type', '')
             if 'text/html' not in content_type:
-                print(f"   📄 Contenu non-HTML ignoré : {content_type}")
+                logger.info(f"   📄 Contenu non-HTML ignoré : {content_type}")
                 self.redis.add_visited(url)
                 return None
             
@@ -309,7 +311,7 @@ class YennengaCrawler:
             
             # Vérifier la qualité du contenu
             if not self.should_save_page(content, title):
-                print(f"   ⚠️ Contenu trop pauvre, ignoré")
+                logger.info(f"   ⚠️ Contenu trop pauvre, ignoré : {url}")
                 self.redis.add_visited(url)
                 return None
             
@@ -339,7 +341,7 @@ class YennengaCrawler:
             # Marquer comme visité
             self.redis.add_visited(url)
             
-            print(f"   ✅ {len(links)} liens trouvés, {new_links} nouveaux | Pages: {self.site_page_count[domain]}/{Config.MAX_PAGES_PER_SITE}")
+            logger.info(f"   ✅ {len(links)} liens trouvés, {new_links} nouveaux | Pages: {self.site_page_count[domain]}/{Config.MAX_PAGES_PER_SITE}")
             return {
                 'url': url,
                 'title': title,
@@ -351,53 +353,53 @@ class YennengaCrawler:
             }
             
         except requests.exceptions.Timeout:
-            print(f"   ⏰ Timeout pour {url} (tentative {attempt}/{Config.MAX_RETRIES})")
+            logger.info(f"   ⏰ Timeout pour {url} (tentative {attempt}/{Config.MAX_RETRIES})")
             if attempt < Config.MAX_RETRIES:
                 delay = min(Config.RETRY_DELAY * (Config.RETRY_BACKOFF ** (attempt - 1)), Config.MAX_RETRY_DELAY)
-                print(f"   🔁 Nouvelle tentative dans {delay}s")
+                logger.info(f"   🔁 Nouvelle tentative dans {delay}s")
                 time.sleep(delay)
                 return self.crawl_url(url, attempt + 1)
             else:
-                print(f"   ❌ Abandon après {Config.MAX_RETRIES} tentatives")
+                logger.error(f"   ❌ Abandon après {Config.MAX_RETRIES} tentatives")
                 self.redis.add_visited(url)
                 self.stats['total_errors'] += 1
                 return None
                 
         except requests.exceptions.ConnectionError as e:
-            print(f"   🔌 Erreur de connexion pour {url} : {e}")
+            logger.warning(f"   🔌 Erreur de connexion pour {url} : {e}")
             if attempt < Config.MAX_RETRIES:
                 delay = min(Config.RETRY_DELAY * (Config.RETRY_BACKOFF ** (attempt - 1)), Config.MAX_RETRY_DELAY)
-                print(f"   🔁 Nouvelle tentative dans {delay}s")
+                logger.info(f"   🔁 Nouvelle tentative dans {delay}s")
                 time.sleep(delay)
                 return self.crawl_url(url, attempt + 1)
             else:
-                print(f"   ❌ Abandon après {Config.MAX_RETRIES} tentatives")
+                logger.error(f"   ❌ Abandon après {Config.MAX_RETRIES} tentatives")
                 self.redis.add_visited(url)
                 self.stats['total_errors'] += 1
                 return None
                 
         except requests.exceptions.SSLError as e:
-            print(f"   🔒 Erreur SSL pour {url} : {e}")
+            logger.error(f"   🔒 Erreur SSL pour {url} : {e}")
             if attempt < Config.MAX_RETRIES:
                 delay = min(Config.RETRY_DELAY * (Config.RETRY_BACKOFF ** (attempt - 1)), Config.MAX_RETRY_DELAY)
-                print(f"   🔁 Nouvelle tentative dans {delay}s")
+                logger.info(f"   🔁 Nouvelle tentative dans {delay}s")
                 time.sleep(delay)
                 return self.crawl_url(url, attempt + 1)
             else:
-                print(f"   ❌ Abandon après {Config.MAX_RETRIES} tentatives")
+                logger.error(f"   ❌ Abandon après {Config.MAX_RETRIES} tentatives")
                 self.redis.add_visited(url)
                 self.stats['total_errors'] += 1
                 return None
                 
         except Exception as e:
-            print(f"   ❌ Erreur inattendue : {e}")
+            logger.error(f"   ❌ Erreur inattendue : {e}")
             if attempt < Config.MAX_RETRIES:
                 delay = min(Config.RETRY_DELAY * (Config.RETRY_BACKOFF ** (attempt - 1)), Config.MAX_RETRY_DELAY)
-                print(f"   🔁 Nouvelle tentative dans {delay}s")
+                logger.info(f"   🔁 Nouvelle tentative dans {delay}s")
                 time.sleep(delay)
                 return self.crawl_url(url, attempt + 1)
             else:
-                print(f"   ❌ Abandon après {Config.MAX_RETRIES} tentatives")
+                logger.error(f"   ❌ Abandon après {Config.MAX_RETRIES} tentatives")
                 self.redis.add_visited(url)
                 self.stats['total_errors'] += 1
                 return None
@@ -405,6 +407,7 @@ class YennengaCrawler:
     def save_page(self, url, title, content, status_code, content_type, site_type):
         """Sauvegarder une page dans la base de données"""
         if not self.db.conn:
+            logger.error("   💾 Aucune connexion à la base de données")
             return
         
         try:
@@ -446,7 +449,7 @@ class YennengaCrawler:
             cur.close()
             
         except Exception as e:
-            print(f"   💾 Erreur de sauvegarde : {e}")
+            logger.error(f"   💾 Erreur de sauvegarde : {e}")
             self.db.conn.rollback()
     
     def get_stats(self):
