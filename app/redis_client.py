@@ -6,7 +6,6 @@ class RedisClient:
         self.client = None
     
     def connect(self):
-        """Établir la connexion à Redis"""
         try:
             self.client = redis.Redis(
                 host=Config.REDIS_HOST,
@@ -22,55 +21,93 @@ class RedisClient:
             return False
     
     def push_url(self, url, priority='normal'):
-        """Ajouter une URL à la file d'attente avec priorité"""
-        if self.client and url:
+        if not url or url == 'None' or not url.strip():
+            return False
+        if not url.startswith(('http://', 'https://')):
+            return False
+        
+        if self.client:
             if priority == 'high':
-                self.client.lpush('urls:to_crawl', url)  # Priorité haute (LIFO)
+                self.client.lpush('urls:to_crawl', url)
             else:
-                self.client.rpush('urls:to_crawl', url)  # Priorité normale (FIFO)
+                self.client.rpush('urls:to_crawl', url)
             return True
         return False
     
     def pop_url(self):
-        """Récupérer une URL de la file d'attente"""
-        if self.client:
-            return self.client.rpop('urls:to_crawl')
+        if not self.client:
+            return None
+        
+        url = self.client.rpop('urls:to_crawl')
+        if url and url != 'None' and url.strip() and url.startswith(('http://', 'https://')):
+            return url
         return None
     
-    def push_retry_url(self, url):
-        """Ajouter une URL à réessayer plus tard"""
-        if self.client and url:
-            self.client.rpush('urls:retry', url)
+    def push_retry_url(self, url, attempt=1):
+        if not url or url == 'None' or not url.strip():
+            return False
+        if not url.startswith(('http://', 'https://')):
+            return False
+        
+        if self.client:
+            retry_data = f"{url}|||{attempt}"
+            self.client.rpush('urls:retry', retry_data)
             return True
         return False
     
     def pop_retry_url(self):
-        """Récupérer une URL à réessayer"""
-        if self.client:
-            return self.client.lpop('urls:retry')
-        return None
+        """Retourne (url, attempt) ou (None, 0) si vide"""
+        if not self.client:
+            return None, 0
+        
+        # Vérifier d'abord si la file retry est vide
+        if self.client.llen('urls:retry') == 0:
+            return None, 0
+        
+        retry_data = self.client.lpop('urls:retry')
+        if not retry_data:
+            return None, 0
+        
+        try:
+            parts = retry_data.split('|||')
+            if len(parts) == 2:
+                url = parts[0].strip()
+                attempt = int(parts[1])
+                if url and url != 'None' and url.startswith(('http://', 'https://')):
+                    return url, attempt
+        except Exception as e:
+            print(f"⚠️ Erreur parsing retry : {e}")
+        
+        return None, 0
     
     def add_visited(self, url):
-        """Marquer une URL comme visitée"""
-        if self.client and url:
+        if not url or url == 'None' or not url.strip():
+            return False
+        if self.client:
             self.client.sadd('urls:visited', url)
             return True
         return False
     
     def is_visited(self, url):
-        """Vérifier si une URL a déjà été visitée"""
-        if self.client and url:
+        if not url or url == 'None' or not url.strip():
+            return True
+        if self.client:
             return self.client.sismember('urls:visited', url)
         return False
     
     def get_pending_count(self):
-        """Obtenir le nombre d'URLs en attente"""
         if self.client:
             return self.client.llen('urls:to_crawl') + self.client.llen('urls:retry')
         return 0
     
+    def clear_queues(self):
+        if self.client:
+            self.client.delete('urls:to_crawl')
+            self.client.delete('urls:retry')
+            self.client.delete('urls:visited')
+            print("🧹 Files Redis vidées")
+    
     def close(self):
-        """Fermer la connexion Redis"""
         if self.client:
             self.client.close()
             print("🔒 Connexion Redis fermée")

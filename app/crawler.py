@@ -1,16 +1,14 @@
 import requests
 import time
-from urllib.parse import urljoin, urlparse, urlunparse
-from bs4 import BeautifulSoup
-from config import Config
 import urllib3
 import warnings
+from urllib.parse import urljoin, urlparse, urlunparse, parse_qs
+from bs4 import BeautifulSoup
+from config import Config
 
-# Désactiver tous les warnings SSL
+# Désactiver les warnings SSL
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 warnings.filterwarnings("ignore", category=urllib3.exceptions.InsecureRequestWarning)
-
-
 
 class YennengaCrawler:
     def __init__(self, db, redis_client):
@@ -22,6 +20,11 @@ class YennengaCrawler:
         })
         self.visited_urls = set()
         self.site_page_count = {}  # Compter les pages par site
+        self.stats = {
+            'total_links_found': 0,
+            'total_pages_crawled': 0,
+            'total_errors': 0
+        }
     
     def normalize_url(self, url):
         """Normaliser une URL pour éviter les duplications inutiles"""
@@ -48,7 +51,7 @@ class YennengaCrawler:
             if netloc.startswith('www.'):
                 netloc = netloc[4:]
             
-            # Reconstruire l'URL
+            # Reconstruire l'URL (garder la query string si utile)
             normalized = urlunparse((
                 parsed.scheme,
                 netloc,
@@ -64,13 +67,159 @@ class YennengaCrawler:
             print(f"⚠️ Erreur de normalisation pour {url} : {e}")
             return url  # En cas d'erreur, retourner l'URL originale
     
-    def crawl_url(self, url):
-        """Crawler une URL et extraire les données"""
-        print(f"🕷️ Crawling : {url}")
+    def is_binary_url(self, url):
+        """Vérifier si l'URL pointe vers un fichier binaire"""
+        url_lower = url.lower()
+        for ext in Config.BLOCKED_EXTENSIONS:
+            if url_lower.endswith(ext):
+                return True
+            # Vérifier aussi si l'extension est dans le chemin (ex: /images/photo.jpg)
+            if f'{ext}' in url_lower:
+                return True
+        return False
+    
+    def should_crawl(self, url):
+        """Vérifier si une URL doit être crawlée"""
+        if not url:
+            return False
         
-        # Vérifier si déjà visité
-        if self.redis.is_visited(url):
+        url_lower = url.lower()
+        
+        # 1. Vérifier la longueur de l'URL
+        if len(url) > Config.MAX_URL_LENGTH:
+            return False
+        
+        # 2. Vérifier les extensions bloquées
+        if self.is_binary_url(url):
+            return False
+        
+        # 3. Vérifier les mots-clés bloqués
+        for keyword in Config.BLOCKED_KEYWORDS:
+            if keyword in url_lower:
+                return False
+        
+        # 4. Vérifier les paramètres de tracking
+        if 'utm_' in url_lower or 'fbclid' in url_lower or 'ref=' in url_lower:
+            return False
+        
+        # 5. Vérifier les anchors (#)
+        if '#' in url:
+            return False
+        
+        # 6. Vérifier les URLs avec trop de paramètres
+        parsed = urlparse(url)
+        if parsed.query:
+            params = parse_qs(parsed.query)
+            if len(params) > 5:
+                return False
+        
+        # 7. Optionnel : ne garder que les URLs avec des mots-clés autorisés
+        # (décommente pour activer)
+        # if not any(keyword in url_lower for keyword in Config.ALLOWED_KEYWORDS):
+        #     return False
+        
+        # 8. Vérifier que le domaine est valide
+        if not parsed.netloc:
+            return False
+        
+        return True
+    
+    def should_save_page(self, content, title):
+        """Vérifier si le contenu est assez riche pour être sauvegardé"""
+        if not content and not title:
+            return False
+        
+        # Nettoyer le contenu
+        clean_content = content.strip() if content else ""
+        clean_title = title.strip() if title else ""
+        
+        # Ignorer les pages avec trop peu de contenu
+        if len(clean_content) < Config.MIN_CONTENT_LENGTH and len(clean_title) < 10:
+            return False
+        
+        # Ignorer les pages qui sont juste des titres ou des menus
+        if len(clean_content) < 100 and len(clean_title) < 20:
+            return False
+        
+        return True
+
+    def extract_links(self, base_url, soup):
+        """Extraire tous les liens avec filtrage amélioré"""
+        links = set()
+        
+        # 🆕 Normaliser le domaine de base (enlever www.)
+        base_domain = urlparse(base_url).netloc
+        if base_domain.startswith('www.'):
+            base_domain = base_domain[4:]  # Enlever 'www.'
+        
+        for a in soup.find_all('a', href=True):
+            href = a['href']
+            
+            if not href or href.startswith('javascript:') or href.startswith('#'):
+                continue
+            
+            full_url = urljoin(base_url, href)
+            clean_url = self.normalize_url(full_url)
+            
+            if not clean_url:
+                continue
+            
+            if not self.should_crawl(clean_url):
+                continue
+            
+            # 🆕 Normaliser le domaine du lien (enlever www.)
+            link_domain = urlparse(clean_url).netloc
+            if link_domain.startswith('www.'):
+                link_domain = link_domain[4:]
+            
+            # Comparer les domaines normalisés
+            if link_domain == base_domain:
+                links.add(clean_url)
+        
+        return list(links)
+    
+    def get_domain_type(self, domain):
+        """Déterminer le type de site (institution, privé, particulier)"""
+        # Domaines institutionnels du Burkina Faso
+        gov_domains = ['gov.bf', 'primature.gov.bf', 'assembleenationale.bf', 
+                      'sig.gov.bf', 'cour-constitutionnelle.bf', 'cese.bf']
+        
+        edu_domains = ['univ-ouaga.bf', 'univ-bobo.bf', 'univ-koudougou.bf', 
+                      'univ-fada.bf', 'univ-dedougou.bf', 'univ-tenkodogo.bf']
+        
+        if any(domain.endswith(gov) or domain.startswith(gov.replace('.', '')) for gov in gov_domains):
+            return 'institution'
+        elif any(domain.endswith(edu) or domain.startswith(edu.replace('.', '')) for edu in edu_domains):
+            return 'education'
+        elif domain.endswith('.org') or 'association' in domain:
+            return 'association'
+        elif domain.endswith('.com') or domain.endswith('.net'):
+            return 'prive'
+        else:
+            return 'particulier'
+    
+    def crawl_url(self, url, attempt=1):
+        """Crawler une URL avec gestion des tentatives"""
+            # Protection contre les URLs None ou vides
+        if not url or url == 'None' or not url.strip():
+            print(f"⚠️ URL invalide ignorée : {url}")
+            return None
+        
+        # Protection contre les URLs mal formées
+        if not url.startswith(('http://', 'https://')):
+            print(f"⚠️ URL mal formée ignorée : {url}")
+            return None
+        
+        print(f"🕷️ Crawling : {url} (tentative {attempt}/{Config.MAX_RETRIES})")        
+        # Vérifier si déjà visité (sauf pour les retry)
+        if attempt == 1 and self.redis.is_visited(url):
             print(f"   ⏭️ Déjà visité : {url}")
+            return None
+        
+        # Vérifier les filtres avant de crawler
+        if not self.should_crawl(url):
+            print(f"   🚫 Filtré : {url}")
+            self.redis.add_visited(url)
             return None
         
         try:
@@ -79,7 +228,8 @@ class YennengaCrawler:
                 url, 
                 timeout=Config.REQUEST_TIMEOUT, 
                 allow_redirects=True,
-                verify=Config.VERIFY_SSL
+                verify=Config.VERIFY_SSL,
+                stream=False
             )
             
             status_code = response.status_code
@@ -98,8 +248,11 @@ class YennengaCrawler:
                 
                 # Ajouter la nouvelle URL normalisée si pas visitée
                 if not self.redis.is_visited(normalized_new):
-                    self.redis.push_url(normalized_new, 'high')
-                    print(f"   📌 Nouvelle URL ajoutée : {normalized_new}")
+                    if self.should_crawl(normalized_new):
+                        self.redis.push_url(normalized_new, 'high')
+                        print(f"   📌 Nouvelle URL ajoutée : {normalized_new}")
+                    else:
+                        print(f"   🚫 Nouvelle URL filtrée")
                 else:
                     print(f"   ⏭️ La nouvelle URL est déjà visitée")
                 
@@ -108,19 +261,40 @@ class YennengaCrawler:
             # Vérifier le statut
             if status_code != 200:
                 print(f"   ⚠️ Status {status_code} pour {url}")
+                
+                # Erreurs serveur : on réessaie
                 if status_code in [500, 502, 503, 504]:
-                    # Erreur serveur, on réessaie plus tard
-                    self.redis.push_retry_url(url)
-                return None
+                    if attempt < Config.MAX_RETRIES:
+                        delay = min(Config.RETRY_DELAY * (Config.RETRY_BACKOFF ** (attempt - 1)), Config.MAX_RETRY_DELAY)
+                        print(f"   🔁 Erreur serveur, nouvelle tentative dans {delay}s")
+                        time.sleep(delay)
+                        return self.crawl_url(url, attempt + 1)
+                    else:
+                        print(f"   ❌ Abandon après {Config.MAX_RETRIES} tentatives")
+                        self.redis.add_visited(url)
+                        return None
+                # Erreurs client (404, 403, etc.) : on abandonne
+                else:
+                    print(f"   🚫 Erreur client, abandon")
+                    self.redis.add_visited(url)
+                    return None
             
             # Vérifier la limite par site
             domain = urlparse(url).netloc
             if domain in self.site_page_count:
                 if self.site_page_count[domain] >= Config.MAX_PAGES_PER_SITE:
                     print(f"   ⛔ Limite atteinte pour {domain} ({Config.MAX_PAGES_PER_SITE} pages)")
+                    self.redis.add_visited(url)
                     return None
             else:
                 self.site_page_count[domain] = 0
+            
+            # Vérifier le type de contenu
+            content_type = response.headers.get('content-type', '')
+            if 'text/html' not in content_type:
+                print(f"   📄 Contenu non-HTML ignoré : {content_type}")
+                self.redis.add_visited(url)
+                return None
             
             # Extraire les données
             soup = BeautifulSoup(response.text, 'html.parser')
@@ -133,21 +307,34 @@ class YennengaCrawler:
                 script.decompose()
             content = soup.get_text(separator=' ', strip=True)[:5000]
             
+            # Vérifier la qualité du contenu
+            if not self.should_save_page(content, title):
+                print(f"   ⚠️ Contenu trop pauvre, ignoré")
+                self.redis.add_visited(url)
+                return None
+            
             # Extraire les liens
             links = self.extract_links(url, soup)
             
+            # Déterminer le type de site
+            site_type = self.get_domain_type(domain)
+            
             # Stocker dans la base
-            self.save_page(url, title, content, status_code, response.headers.get('content-type', ''))
+            self.save_page(url, title, content, status_code, content_type, site_type)
             
             # Incrémenter le compteur de pages pour ce site
             self.site_page_count[domain] = self.site_page_count.get(domain, 0) + 1
+            self.stats['total_pages_crawled'] += 1
             
             # Ajouter les nouveaux liens à Redis
             new_links = 0
             for link in links:
                 if not self.redis.is_visited(link):
-                    self.redis.push_url(link, 'normal')
-                    new_links += 1
+                    if self.should_crawl(link):
+                        # Priorité plus haute pour les pages importantes
+                        priority = 'high' if any(keyword in link.lower() for keyword in Config.ALLOWED_KEYWORDS) else 'normal'
+                        self.redis.push_url(link, priority)
+                        new_links += 1
             
             # Marquer comme visité
             self.redis.add_visited(url)
@@ -158,60 +345,64 @@ class YennengaCrawler:
                 'title': title,
                 'links': len(links),
                 'new_links': new_links,
-                'status': status_code
+                'status': status_code,
+                'domain': domain,
+                'type': site_type
             }
             
         except requests.exceptions.Timeout:
-            print(f"   ⏰ Timeout pour {url} (après {Config.REQUEST_TIMEOUT}s)")
-            self.redis.push_retry_url(url)
-            
+            print(f"   ⏰ Timeout pour {url} (tentative {attempt}/{Config.MAX_RETRIES})")
+            if attempt < Config.MAX_RETRIES:
+                delay = min(Config.RETRY_DELAY * (Config.RETRY_BACKOFF ** (attempt - 1)), Config.MAX_RETRY_DELAY)
+                print(f"   🔁 Nouvelle tentative dans {delay}s")
+                time.sleep(delay)
+                return self.crawl_url(url, attempt + 1)
+            else:
+                print(f"   ❌ Abandon après {Config.MAX_RETRIES} tentatives")
+                self.redis.add_visited(url)
+                self.stats['total_errors'] += 1
+                return None
+                
         except requests.exceptions.ConnectionError as e:
             print(f"   🔌 Erreur de connexion pour {url} : {e}")
-            self.redis.push_retry_url(url)
-            
+            if attempt < Config.MAX_RETRIES:
+                delay = min(Config.RETRY_DELAY * (Config.RETRY_BACKOFF ** (attempt - 1)), Config.MAX_RETRY_DELAY)
+                print(f"   🔁 Nouvelle tentative dans {delay}s")
+                time.sleep(delay)
+                return self.crawl_url(url, attempt + 1)
+            else:
+                print(f"   ❌ Abandon après {Config.MAX_RETRIES} tentatives")
+                self.redis.add_visited(url)
+                self.stats['total_errors'] += 1
+                return None
+                
         except requests.exceptions.SSLError as e:
             print(f"   🔒 Erreur SSL pour {url} : {e}")
-            self.redis.push_retry_url(url)
-            
+            if attempt < Config.MAX_RETRIES:
+                delay = min(Config.RETRY_DELAY * (Config.RETRY_BACKOFF ** (attempt - 1)), Config.MAX_RETRY_DELAY)
+                print(f"   🔁 Nouvelle tentative dans {delay}s")
+                time.sleep(delay)
+                return self.crawl_url(url, attempt + 1)
+            else:
+                print(f"   ❌ Abandon après {Config.MAX_RETRIES} tentatives")
+                self.redis.add_visited(url)
+                self.stats['total_errors'] += 1
+                return None
+                
         except Exception as e:
             print(f"   ❌ Erreur inattendue : {e}")
-            self.redis.push_retry_url(url)
-        
-        return None
-    
-    def extract_links(self, base_url, soup):
-        """Extraire tous les liens internes et absolus"""
-        links = set()
-        for a in soup.find_all('a', href=True):
-            href = a['href']
-            # Ignorer les liens vides ou javascript:
-            if not href or href.startswith('javascript:') or href.startswith('#'):
-                continue
-            
-            # Construire l'URL absolue
-            full_url = urljoin(base_url, href)
-            
-            # Normaliser l'URL
-            clean_url = self.normalize_url(full_url)
-            if not clean_url:
-                continue
-            
-            # Ignorer les fichiers binaires
-            if self.is_binary_url(clean_url):
-                continue
-            
-            # Garder seulement les URLs du même domaine
-            if urlparse(clean_url).netloc == urlparse(base_url).netloc:
-                links.add(clean_url)
-        
-        return list(links)
-    
-    def is_binary_url(self, url):
-        """Vérifier si l'URL pointe vers un fichier binaire"""
-        extensions = ['.jpg', '.jpeg', '.png', '.gif', '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.zip', '.rar', '.mp3', '.mp4', '.avi']
-        return any(url.lower().endswith(ext) for ext in extensions)
-    
-    def save_page(self, url, title, content, status_code, content_type):
+            if attempt < Config.MAX_RETRIES:
+                delay = min(Config.RETRY_DELAY * (Config.RETRY_BACKOFF ** (attempt - 1)), Config.MAX_RETRY_DELAY)
+                print(f"   🔁 Nouvelle tentative dans {delay}s")
+                time.sleep(delay)
+                return self.crawl_url(url, attempt + 1)
+            else:
+                print(f"   ❌ Abandon après {Config.MAX_RETRIES} tentatives")
+                self.redis.add_visited(url)
+                self.stats['total_errors'] += 1
+                return None
+ 
+    def save_page(self, url, title, content, status_code, content_type, site_type):
         """Sauvegarder une page dans la base de données"""
         if not self.db.conn:
             return
@@ -226,13 +417,16 @@ class YennengaCrawler:
             
             if site_row:
                 site_id = site_row[0]
-                # Mettre à jour last_crawled
-                cur.execute("UPDATE sites SET last_crawled = NOW() WHERE id = %s", (site_id,))
+                # Mettre à jour last_crawled et type
+                cur.execute(
+                    "UPDATE sites SET last_crawled = NOW(), type = %s WHERE id = %s",
+                    (site_type, site_id)
+                )
             else:
                 # Créer le site
                 cur.execute(
                     "INSERT INTO sites (domain, type, last_crawled) VALUES (%s, %s, NOW()) RETURNING id",
-                    (domain, 'unknown')
+                    (domain, site_type)
                 )
                 site_id = cur.fetchone()[0]
             
@@ -254,3 +448,11 @@ class YennengaCrawler:
         except Exception as e:
             print(f"   💾 Erreur de sauvegarde : {e}")
             self.db.conn.rollback()
+    
+    def get_stats(self):
+        """Retourner les statistiques du crawler"""
+        return self.stats
+    
+    def get_site_stats(self):
+        """Retourner les statistiques par site"""
+        return self.site_page_count
