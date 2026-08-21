@@ -21,10 +21,13 @@ class RedisClient:
             print(f"❌ Erreur de connexion Redis : {e}")
             return False
     
-    def push_url(self, url):
-        """Ajouter une URL à la file d'attente"""
-        if self.client:
-            self.client.lpush('urls:to_crawl', url)
+    def push_url(self, url, priority='normal'):
+        """Ajouter une URL à la file d'attente avec priorité"""
+        if self.client and url:
+            if priority == 'high':
+                self.client.lpush('urls:to_crawl', url)  # Priorité haute (LIFO)
+            else:
+                self.client.rpush('urls:to_crawl', url)  # Priorité normale (FIFO)
             return True
         return False
     
@@ -34,18 +37,37 @@ class RedisClient:
             return self.client.rpop('urls:to_crawl')
         return None
     
+    def push_retry_url(self, url):
+        """Ajouter une URL à réessayer plus tard"""
+        if self.client and url:
+            self.client.rpush('urls:retry', url)
+            return True
+        return False
+    
+    def pop_retry_url(self):
+        """Récupérer une URL à réessayer"""
+        if self.client:
+            return self.client.lpop('urls:retry')
+        return None
+    
     def add_visited(self, url):
         """Marquer une URL comme visitée"""
-        if self.client:
+        if self.client and url:
             self.client.sadd('urls:visited', url)
             return True
         return False
     
     def is_visited(self, url):
         """Vérifier si une URL a déjà été visitée"""
-        if self.client:
+        if self.client and url:
             return self.client.sismember('urls:visited', url)
         return False
+    
+    def get_pending_count(self):
+        """Obtenir le nombre d'URLs en attente"""
+        if self.client:
+            return self.client.llen('urls:to_crawl') + self.client.llen('urls:retry')
+        return 0
     
     def close(self):
         """Fermer la connexion Redis"""

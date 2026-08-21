@@ -19,5 +19,7 @@ class Config:
     # Crawler
     CRAWL_DELAY = int(os.getenv('CRAWL_DELAY', 2))
     MAX_RETRIES = int(os.getenv('MAX_RETRIES', 3))
-    USER_AGENT = os.getenv('USER_AGENT', 'Mozilla/5.0 (Yennenga Spider/1.0)')
-    TIMEOUT = int(os.getenv('TIMEOUT', 10))
+    REQUEST_TIMEOUT = int(os.getenv('REQUEST_TIMEOUT', 30))
+    MAX_PAGES_PER_SITE = int(os.getenv('MAX_PAGES_PER_SITE', 1000))
+    USER_AGENT = os.getenv('USER_AGENT', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36')
+    VERIFY_SSL = os.getenv('VERIFY_SSL', 'False').lower() == 'true'

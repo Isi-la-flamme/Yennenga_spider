@@ -2,7 +2,7 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-# Installer les dépendances système (utile pour lxml, psycopg2)
+# Installer les dépendances système
 RUN apt-get update && apt-get install -y \
     gcc \
     libpq-dev \
