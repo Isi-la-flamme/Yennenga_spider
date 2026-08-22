@@ -2,11 +2,14 @@ import requests
 import time
 import urllib3
 import warnings
+import gc
+from filters import ALLOWED_KEYWORDS, should_ignore_url, get_min_content_length, get_max_pages
 from urllib.parse import urljoin, urlparse, urlunparse, parse_qs
 from bs4 import BeautifulSoup
 from config import Config
 from logger import logger
 from stats import stats
+from filters import should_ignore_url, get_min_content_length, get_max_pages  # 🆕
 
 # Désactiver les warnings SSL
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -85,48 +88,34 @@ class YennengaCrawler:
         if not url:
             return False
         
+        # 🆕 Tout est géré par filters.py
+        if should_ignore_url(url):
+            logger.debug(f"   🚫 Ignoré par les filtres : {url}")
+            return False
+        
+        # Vérifier les paramètres de tracking
         url_lower = url.lower()
-        
-        # 1. Vérifier la longueur de l'URL
-        if len(url) > Config.MAX_URL_LENGTH:
-            return False
-        
-        # 2. Vérifier les extensions bloquées
-        if self.is_binary_url(url):
-            return False
-        
-        # 3. Vérifier les mots-clés bloqués
-        for keyword in Config.BLOCKED_KEYWORDS:
-            if keyword in url_lower:
-                return False
-        
-        # 4. Vérifier les paramètres de tracking
         if 'utm_' in url_lower or 'fbclid' in url_lower or 'ref=' in url_lower:
             return False
         
-        # 5. Vérifier les anchors (#)
+        # Vérifier les anchors (#)
         if '#' in url:
             return False
         
-        # 6. Vérifier les URLs avec trop de paramètres
+        # Vérifier les URLs avec trop de paramètres
         parsed = urlparse(url)
         if parsed.query:
             params = parse_qs(parsed.query)
             if len(params) > 5:
                 return False
         
-        # 7. Optionnel : ne garder que les URLs avec des mots-clés autorisés
-        # (décommente pour activer)
-        # if not any(keyword in url_lower for keyword in Config.ALLOWED_KEYWORDS):
-        #     return False
-        
-        # 8. Vérifier que le domaine est valide
+        # Vérifier que le domaine est valide
         if not parsed.netloc:
             return False
         
         return True
     
-    def should_save_page(self, content, title):
+    def should_save_page(self, content, title, url):
         """Vérifier si le contenu est assez riche pour être sauvegardé"""
         if not content and not title:
             return False
@@ -135,8 +124,12 @@ class YennengaCrawler:
         clean_content = content.strip() if content else ""
         clean_title = title.strip() if title else ""
         
+        # 🆕 Utiliser la longueur minimale spécifique au domaine
+        min_length = get_min_content_length(url)
+        
         # Ignorer les pages avec trop peu de contenu
-        if len(clean_content) < Config.MIN_CONTENT_LENGTH and len(clean_title) < 10:
+        if len(clean_content) < min_length:
+            logger.debug(f"   ⚠️ Contenu trop court ({len(clean_content)} caractères, min: {min_length})")
             return False
         
         # Ignorer les pages qui sont juste des titres ou des menus
@@ -149,10 +142,10 @@ class YennengaCrawler:
         """Extraire tous les liens avec filtrage amélioré"""
         links = set()
         
-        # 🆕 Normaliser le domaine de base (enlever www.)
+        # Normaliser le domaine de base (enlever www.)
         base_domain = urlparse(base_url).netloc
         if base_domain.startswith('www.'):
-            base_domain = base_domain[4:]  # Enlever 'www.'
+            base_domain = base_domain[4:]
         
         for a in soup.find_all('a', href=True):
             href = a['href']
@@ -166,10 +159,14 @@ class YennengaCrawler:
             if not clean_url:
                 continue
             
+            # 🆕 Vérifier les filtres par domaine avant d'ajouter
+            if should_ignore_url(clean_url):
+                continue
+            
             if not self.should_crawl(clean_url):
                 continue
             
-            # 🆕 Normaliser le domaine du lien (enlever www.)
+            # Normaliser le domaine du lien (enlever www.)
             link_domain = urlparse(clean_url).netloc
             if link_domain.startswith('www.'):
                 link_domain = link_domain[4:]
@@ -202,7 +199,7 @@ class YennengaCrawler:
     
     def crawl_url(self, url, attempt=1):
         """Crawler une URL avec gestion des tentatives"""
-            # Protection contre les URLs None ou vides
+        # Protection contre les URLs None ou vides
         if not url or url == 'None' or not url.strip():
             logger.warning("URL vide ou None, ignorée")
             return None
@@ -216,19 +213,34 @@ class YennengaCrawler:
             logger.info(f"   🔒 URL déjà en cours de traitement par un autre worker")
             return None
         
-        logger.info(f"🕷️ Crawling : {url} (tentative {attempt}/{Config.MAX_RETRIES})")
-        # Vérifier si déjà visité (sauf pour les retry)
-        if attempt == 1 and self.redis.is_visited(url):
-            logger.info(f"   ⏭️ Déjà visité : {url}")
-            return None
-        
-        # Vérifier les filtres avant de crawler
-        if not self.should_crawl(url):
-            logger.warning(f"   🚫 Filtré : {url}")
-            self.redis.add_visited(url)
-            return None
-        
         try:
+            logger.info(f"🕷️ Crawling : {url} (tentative {attempt}/{Config.MAX_RETRIES})")
+            
+            # Vérifier si déjà visité (sauf pour les retry)
+            if attempt == 1 and self.redis.is_visited(url):
+                logger.info(f"   ⏭️ Déjà visité : {url}")
+                return None
+            
+            # Vérifier les filtres avant de crawler
+            if not self.should_crawl(url):
+                logger.info(f"   🚫 Filtré : {url}")
+                self.redis.add_visited(url)
+                return None
+            
+            # 🆕 Vérifier la limite spécifique au domaine
+            domain = urlparse(url).netloc
+            if domain.startswith('www.'):
+                domain = domain[4:]
+            max_pages = get_max_pages(url)
+            
+            if domain in self.site_page_count:
+                if self.site_page_count[domain] >= max_pages:
+                    logger.info(f"   ⛔ Limite atteinte pour {domain} ({max_pages} pages)")
+                    self.redis.add_visited(url)
+                    return None
+            else:
+                self.site_page_count[domain] = 0
+            
             # Faire la requête HTTP
             response = self.session.get(
                 url, 
@@ -258,13 +270,13 @@ class YennengaCrawler:
                         self.redis.push_url(normalized_new, 'high')
                         logger.info(f"   📌 Nouvelle URL ajoutée : {normalized_new}")
                     else:
-                        logger.warning(f"   🚫 Nouvelle URL filtrée : {normalized_new}")
+                        logger.info(f"   🚫 Nouvelle URL filtrée : {normalized_new}")
                 else:
                     logger.info(f"   ⏭️ La nouvelle URL est déjà visitée : {normalized_new}")
 
                 return None
             
-            # Dans crawl_url, au niveau de la gestion des statuts
+            # Gestion des statuts
             if status_code != 200:
                 logger.warning(f"   ⚠️ Status {status_code} pour {url}")
                 
@@ -272,7 +284,6 @@ class YennengaCrawler:
                 if status_code in [500, 502, 503, 504]:
                     if attempt < Config.MAX_RETRIES:
                         logger.info(f"   ⏳ Erreur serveur {status_code}, réessai dans 5 minutes")
-                        # 🆕 On met dans la file différée au lieu de bloquer
                         self.redis.push_retry_delayed(url, attempt + 1, delay=300)
                         return None
                     else:
@@ -281,19 +292,9 @@ class YennengaCrawler:
                         return None
                 # Erreurs client (404, 403, etc.) : on abandonne
                 else:
-                    logger.warning(f"   🚫 Erreur client, abandon : {url}")
+                    logger.info(f"   🚫 Erreur client, abandon : {url}")
                     self.redis.add_visited(url)
                     return None
-            
-            # Vérifier la limite par site
-            domain = urlparse(url).netloc
-            if domain in self.site_page_count:
-                if self.site_page_count[domain] >= Config.MAX_PAGES_PER_SITE:
-                    logger.warning(f"   ⛔ Limite atteinte pour {domain} ({Config.MAX_PAGES_PER_SITE} pages)")
-                    self.redis.add_visited(url)
-                    return None
-            else:
-                self.site_page_count[domain] = 0
             
             # Vérifier le type de contenu
             content_type = response.headers.get('content-type', '')
@@ -313,8 +314,8 @@ class YennengaCrawler:
                 script.decompose()
             content = soup.get_text(separator=' ', strip=True)[:5000]
             
-            # Vérifier la qualité du contenu
-            if not self.should_save_page(content, title):
+            # 🆕 Vérifier la qualité du contenu avec l'URL
+            if not self.should_save_page(content, title, url):
                 logger.info(f"   ⚠️ Contenu trop pauvre, ignoré : {url}")
                 self.redis.add_visited(url)
                 return None
@@ -338,7 +339,7 @@ class YennengaCrawler:
                 if not self.redis.is_visited(link):
                     if self.should_crawl(link):
                         # Priorité plus haute pour les pages importantes
-                        priority = 'high' if any(keyword in link.lower() for keyword in Config.ALLOWED_KEYWORDS) else 'normal'
+                        priority = 'high' if any(keyword in link.lower() for keyword in ALLOWED_KEYWORDS) else 'normal'
                         self.redis.push_url(link, priority)
                         new_links += 1
             
@@ -346,6 +347,11 @@ class YennengaCrawler:
             self.redis.add_visited(url)
             
             logger.info(f"   ✅ {len(links)} liens trouvés, {new_links} nouveaux | Pages: {self.site_page_count[domain]}/{Config.MAX_PAGES_PER_SITE}")
+            
+            # 🆕 Nettoyer la mémoire
+            soup.decompose()
+            gc.collect()
+            
             return {
                 'url': url,
                 'title': title,
@@ -356,7 +362,6 @@ class YennengaCrawler:
                 'type': site_type
             }
         
-            
         except requests.exceptions.Timeout:
             logger.info(f"   ⏰ Timeout pour {url} (tentative {attempt}/{Config.MAX_RETRIES})")
             if attempt < Config.MAX_RETRIES:
@@ -412,7 +417,6 @@ class YennengaCrawler:
             # Libérer le lock Redis pour cette URL
             self.redis.release_lock(url)
 
- 
     def save_page(self, url, title, content, status_code, content_type, site_type):
         """Sauvegarder une page dans la base de données"""
         if not self.db.conn:

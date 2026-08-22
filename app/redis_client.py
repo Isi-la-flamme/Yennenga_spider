@@ -1,6 +1,7 @@
 import redis
 import time
 from config import Config
+from filters import should_ignore_url
 
 class RedisClient:
     def __init__(self):
@@ -23,9 +24,14 @@ class RedisClient:
     
     # --- Méthodes existantes ---
     def push_url(self, url, priority='normal'):
+        """Ajouter une URL à la file d'attente avec vérification"""
         if not url or url == 'None' or not url.strip():
             return False
         if not url.startswith(('http://', 'https://')):
+            return False
+        
+        # 🆕 Vérifier les filtres avant d'ajouter
+        if should_ignore_url(url):
             return False
         
         if self.client:

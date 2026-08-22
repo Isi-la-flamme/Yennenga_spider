@@ -90,7 +90,7 @@ docker-compose up -d --scale worker=10
 5. Augmenter le nombre de workers à chaud
 bash
 # Passer de 3 à 5 workers
-docker-compose up -d --scale worker=5 --no-recreate
+docker-compose up -d --scale worker=10 --no-recreate
 6. Réduire le nombre de workers
 bash
 # Passer de 5 à 2 workers
@@ -100,3 +100,9 @@ docker-compose up -d --scale worker=2
 Voir la consommation par conteneur
 bash
 docker stats --no-stream
+
+
+# Exécuter directement sans fichier
+$urls = "https://www.gouvernement.gov.bf","https://www.primature.gov.bf","https://www.assembleenationale.bf","https://www.sig.gov.bf","https://www.cour-constitutionnelle.bf","https://www.cese.bf","https://www.univ-ouaga.bf","https://www.univ-bobo.bf","https://www.lefaso.net","https://www.sidwaya.bf","https://www.bf1news.bf","https://www.burkina24.com"
+foreach ($u in $urls) { docker exec -it yennenga_redis redis-cli LPUSH urls:to_crawl $u 2>$null }
+docker exec -it yennenga_redis redis-cli LLEN urls:to_crawl
