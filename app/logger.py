@@ -1,5 +1,6 @@
 import logging
 import sys
+import os
 from datetime import datetime
 
 class Logger:
@@ -29,12 +30,21 @@ class Logger:
         console_handler.setFormatter(formatter)
         self.logger.addHandler(console_handler)
         
-        # Handler fichier
+        # Handler fichier - avec création automatique du dossier
         try:
-            file_handler = logging.FileHandler('logs/yennenga.log')
+            # 🆕 Créer le dossier logs si nécessaire
+            log_dir = 'logs'
+            if not os.path.exists(log_dir):
+                os.makedirs(log_dir)
+                print(f"📁 Dossier {log_dir} créé")
+            
+            log_file = os.path.join(log_dir, 'yennenga.log')
+            file_handler = logging.FileHandler(log_file)
             file_handler.setLevel(logging.DEBUG)
             file_handler.setFormatter(formatter)
             self.logger.addHandler(file_handler)
+            print(f"📝 Logs écrits dans {log_file}")
+            
         except Exception as e:
             self.logger.warning(f"Impossible d'écrire dans le fichier de logs : {e}")
     

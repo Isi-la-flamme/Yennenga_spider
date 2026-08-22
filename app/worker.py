@@ -1,125 +1,107 @@
+import os
 import time
 import sys
+import psutil
+from logger import logger
 from config import Config
 from models import Database
 from redis_client import RedisClient
 from crawler import YennengaCrawler
 from logger import logger
 from stats import stats
-from sitemap import SitemapParser
-from robots import RobotsParser
+
+class Worker:
+    def __init__(self, worker_id):
+        self.worker_id = worker_id
+        self.worker_name = f"Yennenga-Worker-{worker_id}"
+        self.redis_client = None
+        self.db = None
+        self.crawler = None
+    
+    def connect(self):
+        self.redis_client = RedisClient()
+        if not self.redis_client.connect():
+            logger.error(f"{self.worker_name} : Impossible de se connecter à Redis")
+            return False
+        
+        self.db = Database()
+        if not self.db.connect():
+            logger.error(f"{self.worker_name} : Impossible de se connecter à Postgres")
+            return False
+        
+        if not self.db.init_tables():
+            logger.error(f"{self.worker_name} : Impossible d'initialiser les tables")
+            return False
+        
+        self.crawler = YennengaCrawler(self.db, self.redis_client)
+        return True
+    
+    def run(self):
+        logger.info(f"🕷️ {self.worker_name} – Démarrage")
+        
+        if not self.connect():
+            return
+        
+        logger.info(f"✅ {self.worker_name} connecté et prêt !")
+        
+        try:
+            while True:
+                url = None
+                attempt = 1
+                if psutil.virtual_memory().percent > 85:
+                    logger.warning(f"{self.worker_name} : RAM système à {psutil.virtual_memory().percent}%")
+                
+                # 🆕 1. Vérifier d'abord la file différée
+                delayed_url, delayed_attempt = self.redis_client.pop_retry_delayed()
+                if delayed_url:
+                    url = delayed_url
+                    attempt = delayed_attempt
+                    logger.info(f"{self.worker_name} 🔁 Réessai différé : {url}")
+                else:
+                    # 2. Vérifier la file retry classique
+                    retry_url, retry_attempt = self.redis_client.pop_retry_url()
+                    if retry_url:
+                        url = retry_url
+                        attempt = retry_attempt
+                        logger.info(f"{self.worker_name} 🔁 Réessai : {url}")
+                    else:
+                        # 3. Vérifier la file normale
+                        url = self.redis_client.pop_url()
+                        if url:
+                            logger.debug(f"{self.worker_name} 🆕 Nouvelle URL : {url}")
+                
+                # Si on a une URL valide
+                if url and url != 'None' and url.strip() and url.startswith(('http://', 'https://')):
+                    start_time = time.time()
+                    result = self.crawler.crawl_url(url, attempt)
+                    response_time = time.time() - start_time
+                    
+                    if result:
+                        logger.info(f"{self.worker_name} 📄 {result['title'][:50]}... ({response_time:.1f}s)")
+                    time.sleep(Config.CRAWL_DELAY)
+                else:
+                    pending = self.redis_client.get_pending_count()
+                    if pending > 0:
+                        logger.info(f"{self.worker_name} 💤 {pending} URLs en attente...")
+                    else:
+                        logger.info(f"{self.worker_name} 💤 Aucune URL. Pause 10s...")
+                    time.sleep(10)
+                    
+        except KeyboardInterrupt:
+            logger.info(f"{self.worker_name} 🛑 Arrêt demandé")
+        except Exception as e:
+            logger.error(f"{self.worker_name} ❌ Erreur : {e}")
+            import traceback
+            traceback.print_exc()
+        finally:
+            self.redis_client.close()
+            self.db.close()
+            logger.info(f"{self.worker_name} 👋 Arrêt")
 
 def main():
-    logger.info("🕷️ Yennenga Spider – Le crawler légendaire")
-    logger.info(f"📋 Configuration :")
-    logger.info(f"   - Delay: {Config.CRAWL_DELAY}s")
-    logger.info(f"   - Timeout: {Config.REQUEST_TIMEOUT}s")
-    logger.info(f"   - Max pages/site: {Config.MAX_PAGES_PER_SITE}")
-    logger.info(f"   - Max retries: {Config.MAX_RETRIES}")
-    
-    # Connexion à la base de données
-    db = Database()
-    if not db.connect():
-        logger.error("Impossible de se connecter à Postgres")
-        return
-    
-    # Initialisation des tables
-    if not db.init_tables():
-        logger.error("Impossible d'initialiser les tables")
-        db.close()
-        return
-    
-    # Connexion à Redis
-    redis_client = RedisClient()
-    if not redis_client.connect():
-        logger.error("Impossible de se connecter à Redis")
-        db.close()
-        return
-    
-    # Vider les files pour repartir proprement
-    redis_client.clear_queues()
-    
-    # Initialiser le crawler
-    crawler = YennengaCrawler(db, redis_client)
-    
-    logger.info("✅ Tous les services sont connectés !")
-    logger.info("🕸️ Yennenga Spider est prête à tisser sa toile...")
-    
-    # Ajouter des URLs de test
-    test_urls = [
-        "https://www.gouvernement.gov.bf",
-        "https://www.primature.gov.bf",
-        "https://www.assembleenationale.bf"
-    ]
-    
-    logger.info("📌 Ajout des URLs de test :")
-    for url in test_urls:
-        logger.info(f"   - {url}")
-        redis_client.push_url(url, 'high')
-    
-    logger.info(f"📊 {redis_client.get_pending_count()} URLs en attente\n")
-    
-    try:
-        while True:
-            url = None
-            attempt = 1
-            
-            # 1. Vérifier la file retry
-            retry_url, retry_attempt = redis_client.pop_retry_url()
-            if retry_url:
-                url = retry_url
-                attempt = retry_attempt
-                logger.info(f"🔁 Réessai : {url} (tentative {attempt}/{Config.MAX_RETRIES})")
-            else:
-                # 2. Vérifier la file normale
-                url = redis_client.pop_url()
-                if url:
-                    logger.debug(f"🆕 Nouvelle URL : {url}")
-            
-            # Si on a une URL valide
-            if url and url != 'None' and url.strip() and url.startswith(('http://', 'https://')):
-                start_time = time.time()
-                result = crawler.crawl_url(url, attempt)
-                response_time = time.time() - start_time
-                
-                if result:
-                    logger.info(f"   📄 {result['title'][:50]}...")
-                    stats.pages_crawled += 1
-                time.sleep(Config.CRAWL_DELAY)
-            else:
-                # Aucune URL disponible
-                pending = redis_client.get_pending_count()
-                if pending > 0:
-                    logger.info(f"💤 {pending} URLs en attente...")
-                else:
-                    logger.info("💤 Aucune URL en file d'attente. Pause de 10s...")
-                    # Générer un rapport toutes les 10 minutes
-                    if stats.pages_crawled > 0:
-                        stats.print_report()
-                time.sleep(10)
-                
-    except KeyboardInterrupt:
-        logger.info("🛑 Arrêt demandé par l'utilisateur")
-    except Exception as e:
-        logger.error(f"❌ Erreur inattendue : {e}")
-        import traceback
-        traceback.print_exc()
-    finally:
-        # Rapport final
-        logger.info("\n" + "=" * 60)
-        logger.info("📊 RAPPORT FINAL")
-        logger.info("=" * 60)
-        report = stats.get_report()
-        logger.info(f"⏱️  Uptime: {report['uptime']}")
-        logger.info(f"📄 Pages crawlé : {report['pages_crawled']}")
-        logger.info(f"🔗 Liens trouvés : {report['links_found']}")
-        logger.info(f"➕ Liens ajoutés : {report['links_added']}")
-        logger.info(f"❌ Erreurs : {report['errors']}")
-        logger.info("=" * 60)
-        
-        redis_client.close()
-        db.close()
-        logger.info("👋 Yennenga Spider s'endort...")
+    worker_id = int(os.getenv('WORKER_ID', '1'))
+    worker = Worker(worker_id)
+    worker.run()
 
 if __name__ == "__main__":
     main()

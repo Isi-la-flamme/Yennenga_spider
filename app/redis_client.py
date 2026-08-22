@@ -1,4 +1,5 @@
 import redis
+import time
 from config import Config
 
 class RedisClient:
@@ -20,6 +21,7 @@ class RedisClient:
             print(f"❌ Erreur de connexion Redis : {e}")
             return False
     
+    # --- Méthodes existantes ---
     def push_url(self, url, priority='normal'):
         if not url or url == 'None' or not url.strip():
             return False
@@ -56,11 +58,9 @@ class RedisClient:
         return False
     
     def pop_retry_url(self):
-        """Retourne (url, attempt) ou (None, 0) si vide"""
         if not self.client:
             return None, 0
         
-        # Vérifier d'abord si la file retry est vide
         if self.client.llen('urls:retry') == 0:
             return None, 0
         
@@ -80,6 +80,53 @@ class RedisClient:
         
         return None, 0
     
+    # 🆕 File d'attente différée (pour les erreurs 500)
+    def push_retry_delayed(self, url, attempt=1, delay=300):
+        """Ajouter une URL à réessayer après un délai (ex: 5 minutes)"""
+        if not self.client or not url:
+            return False
+        
+        if not url.startswith(('http://', 'https://')):
+            return False
+        
+        # On stocke l'URL avec le timestamp où elle doit être réessayée
+        retry_at = time.time() + delay
+        retry_data = f"{url}|||{attempt}|||{retry_at}"
+        self.client.zadd('urls:retry_delayed', {retry_data: retry_at})
+        print(f"   ⏳ URL mise en attente différée : {url} (réessai dans {delay}s)")
+        return True
+    
+    def pop_retry_delayed(self):
+        """Récupérer les URLs à réessayer dont le délai est écoulé"""
+        if not self.client:
+            return None, 0
+        
+        now = time.time()
+        
+        # Récupérer toutes les URLs dont le score <= now
+        retry_items = self.client.zrangebyscore('urls:retry_delayed', 0, now)
+        
+        if not retry_items:
+            return None, 0
+        
+        # Prendre la première (la plus ancienne)
+        retry_data = retry_items[0]
+        self.client.zrem('urls:retry_delayed', retry_data)
+        
+        try:
+            parts = retry_data.split('|||')
+            if len(parts) >= 2:
+                url = parts[0].strip()
+                attempt = int(parts[1])
+                if url and url.startswith(('http://', 'https://')):
+                    print(f"   🔁 Réessai différé prêt : {url}")
+                    return url, attempt
+        except Exception as e:
+            print(f"⚠️ Erreur parsing retry différé : {e}")
+        
+        return None, 0
+
+    
     def add_visited(self, url):
         if not url or url == 'None' or not url.strip():
             return False
@@ -97,15 +144,39 @@ class RedisClient:
     
     def get_pending_count(self):
         if self.client:
-            return self.client.llen('urls:to_crawl') + self.client.llen('urls:retry')
+            return self.client.llen('urls:to_crawl') + self.client.llen('urls:retry') + self.client.zcard('urls:retry_delayed')
         return 0
     
     def clear_queues(self):
         if self.client:
             self.client.delete('urls:to_crawl')
             self.client.delete('urls:retry')
+            self.client.delete('urls:retry_delayed')
             self.client.delete('urls:visited')
             print("🧹 Files Redis vidées")
+    
+    # --- Gestion des verrous ---
+    def acquire_lock(self, url, lock_timeout=60):
+        if not self.client or not url:
+            return False
+        
+        lock_key = f"lock:{url}"
+        acquired = self.client.set(lock_key, "locked", nx=True, ex=lock_timeout)
+        
+        if acquired:
+            print(f"   🔒 Verrou acquis pour {url}")
+        else:
+            print(f"   🔒 URL déjà verrouillée")
+        
+        return acquired
+    
+    def release_lock(self, url):
+        if not self.client or not url:
+            return
+        
+        lock_key = f"lock:{url}"
+        self.client.delete(lock_key)
+        print(f"   🔓 Verrou libéré pour {url}")
     
     def close(self):
         if self.client:

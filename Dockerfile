@@ -8,6 +8,9 @@ RUN apt-get update && apt-get install -y \
     libpq-dev \
     && rm -rf /var/lib/apt/lists/*
 
+# 🆕 Créer le dossier logs
+RUN mkdir -p /app/logs
+
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 

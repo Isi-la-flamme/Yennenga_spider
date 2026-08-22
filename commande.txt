@@ -1,0 +1,102 @@
+🧹 Étape 1 : Tout effacer (proprement)
+bash
+# 1. Arrêter tous les conteneurs
+docker-compose down
+
+# 2. Supprimer les volumes (données Redis + Postgres)
+docker-compose down -v
+
+# 3. Supprimer les images (optionnel, pour repartir de zéro)
+docker rmi yennenga_spider-app
+
+# 4. Nettoyer les logs
+rm -rf logs/*
+
+# 5. Reconstruire tout
+docker-compose build --no-cache
+
+# 6. Lancer tout
+docker-compose up -d
+
+# 7. Voir les logs
+docker-compose logs -f
+📊 Étape 2 : Commandes pour voir les stats en direct
+1. URLs en attente (Redis)
+bash
+# Nombre d'URLs dans la file principale
+docker exec -it yennenga_redis redis-cli LLEN urls:to_crawl
+
+# Nombre d'URLs en réessai
+docker exec -it yennenga_redis redis-cli LLEN urls:retry
+
+# Nombre d'URLs en attente différée (erreurs 500)
+docker exec -it yennenga_redis redis-cli ZCARD urls:retry_delayed
+
+# Nombre d'URLs déjà visitées
+docker exec -it yennenga_redis redis-cli SCARD urls:visited
+
+# Afficher toutes les stats en une fois
+docker exec -it yennenga_redis redis-cli INFO keyspace
+2. Pages dans Postgres
+bash
+# Nombre total de pages crawlées
+docker exec -it yennenga_postgres psql -U crawler -d yennenga -c "SELECT COUNT(*) AS total_pages FROM pages;"
+
+# Nombre de sites découverts
+docker exec -it yennenga_postgres psql -U crawler -d yennenga -c "SELECT COUNT(*) AS total_sites FROM sites;"
+
+# Pages par site (top 5)
+docker exec -it yennenga_postgres psql -U crawler -d yennenga -c "
+SELECT s.domain, COUNT(p.id) AS pages 
+FROM sites s 
+JOIN pages p ON s.id = p.site_id 
+GROUP BY s.domain 
+ORDER BY pages DESC 
+LIMIT 5;
+"
+
+# Dernières pages crawlées
+docker exec -it yennenga_postgres psql -U crawler -d yennenga -c "
+SELECT url, title, crawled_at 
+FROM pages 
+ORDER BY crawled_at DESC 
+LIMIT 10;
+"
+
+
+
+Option 2 : Ajouter des workers pour accélérer
+bash
+# Ajouter un 4ème worker
+docker-compose up -d --scale worker-4=1
+
+# OU lancer avec 5 workers
+docker-compose up -d --scale worker=5
+
+
+Commandes pour scaler
+1. Lancer avec 1 worker (par défaut)
+bash
+docker-compose up -d
+2. Lancer avec 3 workers
+bash
+docker-compose up -d --scale worker=3
+3. Lancer avec 5 workers
+bash
+docker-compose up -d --scale worker=5
+4. Lancer avec 10 workers (si tu as la RAM)
+bash
+docker-compose up -d --scale worker=10
+5. Augmenter le nombre de workers à chaud
+bash
+# Passer de 3 à 5 workers
+docker-compose up -d --scale worker=5 --no-recreate
+6. Réduire le nombre de workers
+bash
+# Passer de 5 à 2 workers
+docker-compose up -d --scale worker=2
+
+
+Voir la consommation par conteneur
+bash
+docker stats --no-stream

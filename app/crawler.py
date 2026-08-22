@@ -211,6 +211,10 @@ class YennengaCrawler:
         if not url.startswith(('http://', 'https://')):
             logger.warning(f"URL mal formée ignorée : {url}")
             return None
+
+        if not self.redis.acquire_lock(url):
+            logger.info(f"   🔒 URL déjà en cours de traitement par un autre worker")
+            return None
         
         logger.info(f"🕷️ Crawling : {url} (tentative {attempt}/{Config.MAX_RETRIES})")
         # Vérifier si déjà visité (sauf pour les retry)
@@ -260,17 +264,17 @@ class YennengaCrawler:
 
                 return None
             
-            # Vérifier le statut
+            # Dans crawl_url, au niveau de la gestion des statuts
             if status_code != 200:
                 logger.warning(f"   ⚠️ Status {status_code} pour {url}")
                 
-                # Erreurs serveur : on réessaie
+                # Erreurs serveur : on réessaie plus tard (file différée)
                 if status_code in [500, 502, 503, 504]:
                     if attempt < Config.MAX_RETRIES:
-                        delay = min(Config.RETRY_DELAY * (Config.RETRY_BACKOFF ** (attempt - 1)), Config.MAX_RETRY_DELAY)
-                        logger.info(f"   🔁 Erreur serveur, nouvelle tentative dans {delay}s")
-                        time.sleep(delay)
-                        return self.crawl_url(url, attempt + 1)
+                        logger.info(f"   ⏳ Erreur serveur {status_code}, réessai dans 5 minutes")
+                        # 🆕 On met dans la file différée au lieu de bloquer
+                        self.redis.push_retry_delayed(url, attempt + 1, delay=300)
+                        return None
                     else:
                         logger.error(f"   ❌ Abandon après {Config.MAX_RETRIES} tentatives")
                         self.redis.add_visited(url)
@@ -351,6 +355,7 @@ class YennengaCrawler:
                 'domain': domain,
                 'type': site_type
             }
+        
             
         except requests.exceptions.Timeout:
             logger.info(f"   ⏰ Timeout pour {url} (tentative {attempt}/{Config.MAX_RETRIES})")
@@ -403,6 +408,10 @@ class YennengaCrawler:
                 self.redis.add_visited(url)
                 self.stats['total_errors'] += 1
                 return None
+        finally:
+            # Libérer le lock Redis pour cette URL
+            self.redis.release_lock(url)
+
  
     def save_page(self, url, title, content, status_code, content_type, site_type):
         """Sauvegarder une page dans la base de données"""
