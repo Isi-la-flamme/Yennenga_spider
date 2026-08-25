@@ -214,7 +214,7 @@ class YennengaCrawler:
         else:
             return 'particulier'
 
-    def crawl_url(self, url, attempt=1):
+    def crawl_url(self, url, attempt=1, job_id=None):
         """Crawler une URL avec gestion des tentatives"""
         # Protection contre les URLs None ou vides
         if not url or url == 'None' or not url.strip():
@@ -241,7 +241,8 @@ class YennengaCrawler:
         heartbeat_thread.start()
 
         try:
-            logger.info(f"🕷️ Crawling : {url} (tentative {attempt}/{Config.MAX_RETRIES})")
+            job_tag = f"[Job:{job_id}] " if job_id else ""
+            logger.info(f"{job_tag}🕷️ Crawling : {url} (tentative {attempt}/{Config.MAX_RETRIES})")
 
             # Vérifier si déjà visité (sauf pour les retry)
             if attempt == 1 and self.redis.is_visited(url):
@@ -381,7 +382,7 @@ class YennengaCrawler:
             # Marquer comme visité UNIQUEMENT si tout a réussi
             self.redis.add_visited(url)
 
-            logger.info(f"   ✅ {len(links)} liens trouvés, {new_links} nouveaux | Pages: {self.site_page_count[domain]}/{Config.MAX_PAGES_PER_SITE}")
+            logger.info(f"   ✅ {job_tag}{len(links)} liens trouvés, {new_links} nouveaux | Pages: {self.site_page_count[domain]}/{Config.MAX_PAGES_PER_SITE}")
 
             # Nettoyer la mémoire
             soup.decompose()
