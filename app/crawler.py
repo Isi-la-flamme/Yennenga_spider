@@ -11,6 +11,9 @@ from bs4 import BeautifulSoup
 from config import Config
 from logger import logger
 from stats import stats
+from robots import RobotsParser
+from rate_limiter import RateLimiter
+from ssrf_guard import SSRFGuard
 
 # Désactiver les warnings SSL
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -26,6 +29,9 @@ class YennengaCrawler:
         })
         self.visited_urls = set()
         self.site_page_count = {}  # Compter les pages par site
+        self.robots = RobotsParser()  # 🆕 Parser robots.txt
+        self.rate_limiter = RateLimiter(redis_client)  # 🆕 Rate limiter distribué
+        self.ssrf_guard = SSRFGuard()  # 🆕 Protection SSRF
         self.stats = {
             'total_links_found': 0,
             'total_pages_crawled': 0,
@@ -255,6 +261,16 @@ class YennengaCrawler:
                 self.redis.add_visited(url)
                 return None
 
+            # 🆕 Vérifier robots.txt
+            if not self.robots.is_allowed(url):
+                logger.info(f"   🤖 Bloqué par robots.txt : {url}")
+                self.redis.add_visited(url)
+                return None
+
+            # 🆕 Récupérer le crawl-delay du robots.txt
+            domain_crawl_delay = self.robots.get_crawl_delay(url)
+            effective_delay = max(Config.CRAWL_DELAY, domain_crawl_delay)
+
             # Vérifier la limite spécifique au domaine
             domain = urlparse(url).netloc
             if domain.startswith('www.'):
@@ -268,6 +284,16 @@ class YennengaCrawler:
                     return None
             else:
                 self.site_page_count[domain] = 0
+
+            # 🆕 Vérifier la sécurité SSRF
+            if not self.ssrf_guard.is_safe(url):
+                reason = self.ssrf_guard.get_reason()
+                logger.warning(f"   🛡️  SSRF bloqué : {reason}")
+                self.redis.add_visited(url)
+                return None
+
+            # 🆕 Attendre le rate limit du domaine
+            self.rate_limiter.wait_if_needed(url, crawl_delay=effective_delay)
 
             # Faire la requête HTTP
             response = self.session.get(
@@ -357,6 +383,9 @@ class YennengaCrawler:
             # Stocker dans la base
             try:
                 self.save_page(url, title, content, status_code, content_type, site_type)
+
+                # 🆕 Marquer le domaine comme crawlé (pour le rate limiter)
+                self.rate_limiter.mark_crawled(url)
             except Exception as db_err:
                 # 🔴 CRITIQUE : si la DB échoue, on ne marque PAS l'URL comme visitée
                 # et on la remet en retry pour qu'un autre worker (ou plus tard) la retraite
@@ -425,17 +454,34 @@ class YennengaCrawler:
                 return None
 
         except requests.exceptions.SSLError as e:
-            logger.error(f"   🔒 Erreur SSL pour {url} : {e}")
-            if attempt < Config.MAX_RETRIES:
-                delay = min(Config.RETRY_DELAY * (Config.RETRY_BACKOFF ** (attempt - 1)), Config.MAX_RETRY_DELAY)
-                logger.info(f"   🔁 Nouvelle tentative dans {delay}s")
-                time.sleep(delay)
-                return self.crawl_url(url, attempt + 1)
+            error_msg = str(e)
+
+            if "certificate verify failed" in error_msg or "CERTIFICATE_VERIFY_FAILED" in error_msg:
+                if Config.VERIFY_SSL:
+                    # En production (VERIFY_SSL=True) : certificat invalide = on abandonne
+                    logger.warning(f"   🔒 Certificat SSL invalide pour {url} : {error_msg[:80]}")
+                    logger.info(f"   🚫 URL abandonnée (certificat non valide)")
+                    self.redis.add_visited(url)
+                    self.stats['total_errors'] += 1
+                    return None
+                else:
+                    # En dev (VERIFY_SSL=False) : ne devrait pas arriver, mais si c'est le cas
+                    logger.warning(f"   🔒 Erreur SSL inattendue (VERIFY_SSL=False) : {error_msg[:80]}")
+                    self.redis.add_visited(url)
+                    return None
             else:
-                logger.error(f"   ❌ Abandon après {Config.MAX_RETRIES} tentatives")
-                self.redis.add_visited(url)
-                self.stats['total_errors'] += 1
-                return None
+                # Autre erreur SSL (ex: handshake failure)
+                logger.warning(f"   🔒 Erreur SSL pour {url} : {error_msg[:80]}")
+                if attempt < Config.MAX_RETRIES:
+                    delay = min(Config.RETRY_DELAY * (Config.RETRY_BACKOFF ** (attempt - 1)), Config.MAX_RETRY_DELAY)
+                    logger.info(f"   🔁 Nouvelle tentative dans {delay}s")
+                    time.sleep(delay)
+                    return self.crawl_url(url, attempt + 1)
+                else:
+                    logger.error(f"   ❌ Abandon après {Config.MAX_RETRIES} tentatives")
+                    self.redis.add_visited(url)
+                    self.stats['total_errors'] += 1
+                    return None
 
         except Exception as e:
             logger.error(f"   ❌ Erreur inattendue : {e}")
